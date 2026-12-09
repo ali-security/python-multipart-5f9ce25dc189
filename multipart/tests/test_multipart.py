@@ -294,16 +294,58 @@ class TestParseOptionsHeader(unittest.TestCase):
         self.assertEqual(t, b'application/x-www-form-urlencoded')
         self.assertLess(end_time - start_time, 1.0)
 
-    def test_handles_rfc_2231(self):
+    def test_ignores_rfc_2231_extended_param(self):
+        # RFC 7578 §4.2 forbids the RFC 5987/2231 extended syntax, so the
+        # decoded `param*` value is not exposed under `param`.
         t, p = parse_options_header(b'text/plain; param*=us-ascii\'en-us\'encoded%20message')
 
-        self.assertEqual(p[b'param'], b'encoded message')
+        self.assertEqual(t, b'text/plain')
+        self.assertEqual(p, {})
 
-    def test_rejects_oversized_rfc_2231_index(self):
+    def test_plain_param_authoritative_over_extended(self):
+        # When both plain and extended forms are present, the plain one wins
+        # and the extended one is ignored.
+        _, p = parse_options_header(b'form-data; name="comment"; name*=utf-8\'\'other')
+
+        self.assertEqual(p, {b'name': b'comment'})
+
+    def test_ignores_rfc_2231_continuation_filename(self):
+        _, p = parse_options_header(b'form-data; name="f"; filename*0="a"; filename*1="b.txt"')
+
+        self.assertEqual(p, {b'name': b'f'})
+
+    def test_ignores_oversized_rfc_2231_index(self):
         t, p = parse_options_header('text/plain; filename*' + ('1' * 4301) + "*=utf-8''x")
 
         self.assertEqual(t, b'text/plain')
         self.assertEqual(p, {})
+
+    def test_ignores_mixed_rfc_2231_continuations(self):
+        t, p = parse_options_header("text/plain; filename*=utf-8''a; filename*0*=utf-8''b")
+
+        self.assertEqual(t, b'text/plain')
+        self.assertEqual(p, {})
+
+    def test_ignores_extended_param_case_insensitively(self):
+        _, p = parse_options_header(b"text/plain; UPPER*=utf-8''X")
+
+        self.assertEqual(p, {})
+
+    def test_preserves_quoted_semicolons_and_escapes(self):
+        _, p = parse_options_header(b'text/plain; a="x;y"; b="esc \\" quote"')
+
+        self.assertEqual(p, {b'a': b'x;y', b'b': b'esc " quote'})
+
+    def test_preserves_content_type_case(self):
+        t, p = parse_options_header(b'Text/Plain; a=b')
+
+        self.assertEqual(t, b'Text/Plain')
+        self.assertEqual(p, {b'a': b'b'})
+
+    def test_preserves_backslash_unquoting_order(self):
+        _, p = parse_options_header(b'text/plain; q="a\\\\b"')
+
+        self.assertEqual(p, {b'q': b'a\\b'})
 
 
 class TestBaseParser(unittest.TestCase):
@@ -1372,6 +1414,31 @@ class TestFormParser(unittest.TestCase):
 
         self.assertEqual(fields[2].field_name, b'baz')
         self.assertEqual(fields[2].value, b'asdf')
+
+    def test_rfc_2231_extended_params_do_not_override_plain(self):
+        # An RFC 2231 `name*=` / `filename*=` parameter must not override the
+        # plain `name=` / `filename=` parameter that other components see.
+        self.make('boundary')
+        data = (
+            b'--boundary\r\n'
+            b'Content-Disposition: form-data; name="comment"; name*=utf-8\'\'admin\r\n'
+            b'\r\n'
+            b'hello\r\n'
+            b'--boundary\r\n'
+            b'Content-Disposition: form-data; name="upload"; filename="safe.txt"; '
+            b'filename*=UTF-8\'\'evil.php\r\n'
+            b'Content-Type: text/plain\r\n'
+            b'\r\n'
+            b'data\r\n'
+            b'--boundary--\r\n'
+        )
+        self.f.write(data)
+        self.f.finalize()
+
+        self.assert_field(b'comment', b'hello')
+        self.assertEqual(self.fields, [])
+        self.assert_file(b'upload', b'safe.txt', b'data')
+        self.assertEqual(self.files, [])
 
     @parametrize('case', sorted(PREAMBLE_TEST_CHUNKS))
     def test_multipart_parser_preamble_before_first_boundary(self, case):
