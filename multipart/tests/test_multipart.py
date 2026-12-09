@@ -4,8 +4,10 @@ import glob
 import yaml
 import base64
 import random
+import logging
 import tempfile
 import unittest
+import pytest
 from .compat import (
     parametrize,
     parametrize_class,
@@ -852,7 +854,7 @@ class TestFormParser(unittest.TestCase):
             return
 
         # No error!
-        self.assertEqual(processed, len(param['test']))
+        self.assertEqual(processed, len(param['test']), param['name'])
 
         # Assert that the parser gave us the appropriate fields/files.
         for e in param['result']['expected']:
@@ -1215,6 +1217,75 @@ class TestFormParser(unittest.TestCase):
 
         self.assertEqual(fields[2].field_name, b'baz')
         self.assertEqual(fields[2].value, b'asdf')
+
+    @pytest.fixture(autouse=True)
+    def inject_fixtures(self, caplog):
+        self._caplog = caplog
+
+    def test_multipart_parser_newlines_before_first_boundary(self):
+        """This test makes sure that the parser does not log a line per newline before the first boundary."""
+        num = 5_000_000
+        data = (
+            "\r\n" * num + "--boundary\r\n"
+            'Content-Disposition: form-data; name="file"; filename="filename.txt"\r\n'
+            "Content-Type: text/plain\r\n\r\n"
+            "hello\r\n"
+            "--boundary--"
+        )
+
+        files = []
+
+        def on_file(f):
+            files.append(f)
+
+        f = FormParser("multipart/form-data", on_field=Mock(), on_file=on_file, boundary="boundary")
+        with self._caplog.at_level(logging.DEBUG):
+            f.write(data.encode("latin-1"))
+            # The leading CR/LF bytes must not emit a log event each - that is the DoS.
+            assert len(self._caplog.records) < 1000
+
+    def test_multipart_parser_data_after_last_boundary(self):
+        """This test makes sure that the parser does not handle when there is junk data after the last boundary."""
+        num = 50_000_000
+        data = (
+            "--boundary\r\n"
+            'Content-Disposition: form-data; name="file"; filename="filename.txt"\r\n'
+            "Content-Type: text/plain\r\n\r\n"
+            "hello\r\n"
+            "--boundary--" + "-" * num + "\r\n"
+        )
+
+        files = []
+
+        def on_file(f):
+            files.append(f)
+
+        f = FormParser("multipart/form-data", on_field=Mock(), on_file=on_file, boundary="boundary")
+        with self._caplog.at_level(logging.WARNING):
+            f.write(data.encode("latin-1"))
+            # The junk is skipped in one step, so it is logged once - not once per byte.
+            assert len(self._caplog.records) == 1
+            assert self._caplog.records[0].getMessage() == "Skipping data after last boundary"
+
+    def test_multipart_parser_data_end_with_crlf_without_warnings(self):
+        """This test makes sure that the parser does not handle when the data ends with a CRLF."""
+        data = (
+            "--boundary\r\n"
+            'Content-Disposition: form-data; name="file"; filename="filename.txt"\r\n'
+            "Content-Type: text/plain\r\n\r\n"
+            "hello\r\n"
+            "--boundary--\r\n"
+        )
+
+        files = []
+
+        def on_file(f):
+            files.append(f)
+
+        f = FormParser("multipart/form-data", on_field=Mock(), on_file=on_file, boundary="boundary")
+        with self._caplog.at_level(logging.WARNING):
+            f.write(data.encode("latin-1"))
+            assert len(self._caplog.records) == 0
 
     def test_max_size_multipart(self):
         # Load test data.
