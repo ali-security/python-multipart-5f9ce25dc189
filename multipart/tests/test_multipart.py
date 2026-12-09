@@ -273,6 +273,37 @@ class TestParseOptionsHeader(unittest.TestCase):
 
         self.assertEqual(p[b'filename'], b'file.txt')
 
+    def test_cve_2024_24762(self):
+        # This is a test for CVE-2024-24762
+        # https://nvd.nist.gov/vuln/detail/CVE-2024-24762
+        import time
+
+        start_time = time.time()
+        parse_options_header('application/x-www-form-urlencoded; !="\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\')
+        end_time = time.time()
+        self.assertLess(end_time - start_time, 1.0)
+
+    def test_redos_attack_quoted_backslashes(self):
+        # A quoted value followed by many backslashes hung the old regex.
+        import time
+
+        start_time = time.time()
+        t, p = parse_options_header('application/x-www-form-urlencoded; a="b' + ('\\' * 5000))
+        end_time = time.time()
+        self.assertEqual(t, b'application/x-www-form-urlencoded')
+        self.assertLess(end_time - start_time, 1.0)
+
+    def test_handles_rfc_2231(self):
+        t, p = parse_options_header(b'text/plain; param*=us-ascii\'en-us\'encoded%20message')
+
+        self.assertEqual(p[b'param'], b'encoded message')
+
+    def test_rejects_oversized_rfc_2231_index(self):
+        t, p = parse_options_header('text/plain; filename*' + ('1' * 4301) + "*=utf-8''x")
+
+        self.assertEqual(t, b'text/plain')
+        self.assertEqual(p, {})
+
 
 class TestBaseParser(unittest.TestCase):
     def setUp(self):
